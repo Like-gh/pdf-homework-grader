@@ -11,6 +11,7 @@ import csv
 import os
 import re
 import tempfile
+import time
 
 # 候选编码，按优先级尝试。Canvas 在中文环境导出常见 utf-8-sig，也有 gb18030/GBK。
 ENCODINGS = ("utf-8-sig", "utf-8", "gb18030", "latin-1")
@@ -52,20 +53,65 @@ def write_csv_rows(path, rows, encoding="utf-8-sig"):
         csv.writer(f).writerows(rows)
 
 
-def write_csv_rows_atomic(path, rows, encoding="utf-8-sig"):
+def _target_problem(path):
+    """返回目标 CSV 不可写的人类可读原因；可写则返回 None。
+
+    Windows 上 os.replace 报 WinError 5（拒绝访问）有两个主要原因：
+    目标文件被 Excel/WPS/记事本独占打开，或文件带只读属性。直接把原始
+    OSError 抛给用户没有任何可操作性，因此这里提前诊断并给出处置建议。
+    """
+    if not os.path.exists(path):
+        return None
+    try:
+        if not (os.stat(path).st_mode & 0o200):
+            return ("成绩单文件带有「只读」属性，无法更新。\n"
+                    "请右键该文件 → 属性 → 取消勾选「只读」后重新导出。")
+    except OSError:
+        pass
+    try:
+        with open(path, "r+b"):
+            pass
+    except PermissionError:
+        return ("成绩单文件正被其它程序占用（常见于 Excel / WPS / 记事本中打开着该 CSV）。\n"
+                "请先关闭该程序，再重新点击「导出Canvas」。")
+    except OSError as e:
+        return f"无法访问成绩单文件：{e}"
+    return None
+
+
+def write_csv_rows_atomic(path, rows, encoding="utf-8-sig", retries=8, delay=0.25):
     """把 rows 原子写回 path：先写同目录临时文件，成功后再整体替换。
 
     不再另存 .bak 备份，但安全性不降低：直接以 "w" 打开原文件会先截断它，
-    一旦写入中途失败（磁盘满、编码错误、被 Excel 占用）成绩单就损坏了；
-    原子替换则保证原文件要么完整保留、要么被完整的新内容取代。
+    一旦写入中途失败成绩单就损坏了；原子替换则保证原文件要么完整保留、
+    要么被完整的新内容取代。
+
+    针对 WinError 5 做两层防护：
+      1. 写入前预检占用/只读，直接给出可操作提示，不做无用写入；
+      2. 替换时短暂重试，覆盖杀毒软件扫描等瞬态占用（总计约 2 秒）。
     临时文件在成功或失败后都会被清除，目录里不会留下任何多余文件。
     """
+    problem = _target_problem(path)
+    if problem:
+        raise PermissionError(problem)
+
     directory = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(prefix="._canvas_", suffix=".tmp", dir=directory)
     os.close(fd)
     try:
         write_csv_rows(tmp, rows, encoding=encoding)
-        os.replace(tmp, path)
+        last_err = None
+        for _ in range(retries):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as e:
+                last_err = e
+                time.sleep(delay)
+        problem = _target_problem(path)
+        if problem:
+            raise PermissionError(problem)
+        raise last_err
     finally:
         if os.path.exists(tmp):
             try:
@@ -244,17 +290,22 @@ def looks_like_real_student(name, ids):
     return True
 
 
-def apply_scores(rows, meta, index, assignment_id, primary_of=None, absent_value=None):
+def apply_scores(rows, meta, index, assignment_id, primary_of=None,
+                 absent_value=None, absent_keys=None):
     """把分数回填到指定作业列。
 
     Args:
         absent_value: 若为 None（默认），未匹配的行保持原值不变。
-            若给字符串（如 "0"），则把「有身份但本批次没有成绩」的真实学生行
-            写成该值，用于登记缺交/零分。Canvas 示例行始终跳过。
+            若给字符串（如 ""），则把「明确登记为未交」的真实学生行写成该值。
+            Canvas 示例行始终跳过。
+        absent_keys: 需要登记为未交的学生标识符集合（学号/姓名）。
+            若为 None 则对所有未匹配行生效；若给出集合，则只清空集合内的行 ——
+            这样「已提交但尚未批改」的学生不会被误判为缺交。
 
     返回 dict:
       updated    成功回填分数的行数
-      absent     被登记为缺交的行数
+      absent     被登记为未交的行数
+      absent_names 被登记为未交的学生名（列表）
       unmatched  既无成绩也未登记的行（列表 of dict）
       unused     有成绩但未写入到任何行的学生主键（列表）
     """
@@ -262,6 +313,7 @@ def apply_scores(rows, meta, index, assignment_id, primary_of=None, absent_value
     id_cols = meta["id_cols"]
     name_col = meta["name_col"] if meta["name_col"] is not None else meta["student_col"]
     primary_of = primary_of or {}
+    absent_keys = set(absent_keys or ())
 
     updated = 0
     absent = 0
@@ -297,8 +349,13 @@ def apply_scores(rows, meta, index, assignment_id, primary_of=None, absent_value
         ids = [row[c].strip() for c in id_cols if c < len(row) and row[c].strip()]
 
         if score is None:
-            # 缺交登记：本次作业没有成绩的真实学生，明确写 0
-            if absent_value is not None and looks_like_real_student(label, ids):
+            # 未交登记：仅对明确列出的学生清空成绩，Canvas 示例行始终跳过。
+            # 未列入集合的（例如已交但尚未批改的学生）保持原值不动。
+            is_absentee = (not absent_keys
+                           or label in absent_keys
+                           or any(sid in absent_keys for sid in ids))
+            if (absent_value is not None and is_absentee
+                    and looks_like_real_student(label, ids)):
                 while len(row) <= col:
                     row.append("")
                 row[col] = absent_value

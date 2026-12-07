@@ -5,20 +5,9 @@
   "mark_multiplier": 1.0,
   "full_score": 100.0,
   "comment_size": 12,
-  "score_presets": [
-    1,
-    2,
-    3,
-    5,
-    10,
-    15,
-    18,
-    20,
-    26,
-    30
-  ],
+  "score_presets": [1, 2, 3, 5, 10, 20],
   "comment_presets": [
-    "Well done! ✓",
+    "Well done!",
     "Good effort!",
     "Add oil! 加油!",
     "Needs improvement",

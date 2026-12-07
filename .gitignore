@@ -13,6 +13,10 @@ garbage/
 
 # ===== 本地状态与隐私配置 =====
 # 运行时生成的本地配置（含个人路径、上次打开的学生文件、批次 ID）
+# 真实 config.json 由程序在 src/ 下自动生成并持续改写，里面会记下本机路径
+# 与当前学生文件名，绝不提交；仓库只提供 src/config.example.json 模板。
+src/config.json
+config.json
 config.local.json
 config.json.bak
 config.json.backup

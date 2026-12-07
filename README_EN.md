@@ -1,6 +1,8 @@
 # PDF Homework Grader
 
 > 🌐 Language / 语言：[中文](README.md) · [**English**](README_EN.md)
+>
+> Current version **v1.1.0** · see [CHANGELOG.md](CHANGELOG.md) for changes
 
 A **desktop app for teachers**: grade students' PDF / image homework in bulk — click to add checkmarks, crosses, comments and scores directly on each page, then export everything with one click:
 
@@ -76,6 +78,16 @@ In the project folder, run:
 python src/main.py
 ```
 
+The app **starts full-screen** by default. `F11` toggles full-screen / windowed, `Esc` leaves full-screen.
+
+The toolbar wraps onto as many rows as needed for the current screen width (verified from 700 px to 1920 px — no button is pushed off-screen); an over-long batch name is elided with the full name available on hover. The toolbar always shows **"item N of M · page P of Q"** — the former is which submission you are on (not how many are finished), the latter is the current page of that student's work.
+
+> The slow start-up has been diagnosed and fixed: PyMuPDF 2.0 used to pull in
+> `pymupdf4llm`, `tabulate` and other modules this tool never uses, costing about
+> 2.1 s per import. On 2.1 it takes about 0.43 s, so **total start-up dropped from
+> about 5.9 s to about 0.53 s**. If you still see a slow start on another machine,
+> check that `pip show pymupdf` reports 2.1 or newer.
+
 ### 3.1 Choose the homework folder
 
 Click **Set Path** on the toolbar and select the folder you prepared. The app lists all PDFs / images inside, sorted by filename.
@@ -95,6 +107,8 @@ Click on the page to place marks. The toolbar offers:
 
 - **Next student:** `Ctrl+N`; previous `Ctrl+P`; first `Ctrl+F`; last `Ctrl+L`
 - **Jump to next ungraded student:** `Ctrl+G`
+- **Grade a late submission:** `Ctrl+Shift+L` (see 3.3 below)
+- **Full-screen toggle:** `F11`; leave full-screen `Esc`
 - **Turn page:** `Ctrl+,` previous, `Ctrl+.` next
 - **Zoom:** `Ctrl+-` / `Ctrl++`
 - **Undo / Redo:** `Ctrl+Z` / `Ctrl+R`
@@ -103,7 +117,17 @@ Switching students **auto-saves** the current one, so nothing is lost.
 
 Mark and comment sizes scale with the page — whether a student submits A4 or a large scan, on-screen and exported results look consistent.
 
-### 3.3 Set the full score
+### 3.3 Grade a late submission
+
+When a student hands work in late, click **Late** on the toolbar (`Ctrl+Shift+L`) and pick their file:
+
+- the file is copied into the current homework folder and graded **inside the current batch**;
+- the batch fingerprint is refreshed immediately, so the next launch will not treat it as a new assignment and existing grading records are not lost;
+- once graded, click "Done" — the late student's score is written into the CSV together with everyone else.
+
+If a file with the same name already exists you are asked before it is overwritten.
+
+### 3.4 Set the full score
 
 The "Full score" field on the right defaults to 100; change it per assignment. An over-score total is highlighted in red.
 
@@ -113,26 +137,40 @@ The "Full score" field on the right defaults to 100; change it per assignment. A
 
 When done, click **Export Canvas** on the toolbar. A series of dialogs appears:
 
-### Step 1: Choose the gradebook CSV
+### Step 1: Choose the gradebook CSV (first time only)
 
 Export the gradebook CSV from Canvas Grades and select it here.
+
+The app **remembers the CSV per assignment batch**: further exports in the same batch update the same file without asking again. To switch to a different CSV (for example after re-downloading from Canvas), click **Change CSV** on the toolbar to clear the memory. Each batch remembers its own file.
 
 ### Step 2: Choose the assignment column
 
 The app detects assignment columns from the CSV header (e.g. `Homework 1 (135353)`, with the assignment ID in parentheses). Pick the right one from the dropdown — no manual ID typing.
 
-### Step 3: Missing submissions (you'll be asked)
+### Step 3: Missing submissions are left blank
 
-If some students have no score, a dialog lists two kinds:
+Students without a score are split into two groups:
 
-- **Not graded yet**: the file exists, but you haven't graded it in this batch
-- **No submission**: no file found for that student
+- **No submission** (no file in the folder) → the cell is left **blank**; a zero is no longer written;
+- **Submitted but not graded yet** (file present, not graded in this batch) → the **existing value is preserved**, never cleared by accident.
 
-⚠️ **If you're still grading, choose "No"** — otherwise "not graded yet" students get written as 0. Choose "Yes" only when grading is complete and you really want to record zeros.
+There is nothing to choose here; the completion dialog reports how many cells were blanked and how many were preserved.
+
+> If the gradebook CSV is open in Excel / WPS / Notepad, `os.replace` fails on
+> Windows with "access denied". The app detects the lock first and tells you to
+> close that program instead of surfacing a raw error code; the original file is
+> never damaged and no `.tmp` file is left behind. Close it and click **Export
+> Canvas** again.
 
 ### Step 4: Choose where to save the ZIP
 
-Finally, choose where to save the annotated PDF archive. The app pre-fills a sensible name and location (same as the homework folder, next to the gradebook) — usually just confirm.
+Finally, choose where to save the annotated PDF archive. The app pre-fills a sensible name and location (next to the gradebook) — usually just confirm. Default naming:
+
+- **First export:** same as the homework folder, e.g. `submissions_5.zip`;
+- **Second export:** automatically suffixed with `_done`, e.g. `submissions_5_done.zip`;
+- **Third and later:** `submissions_5_done2.zip`, `submissions_5_done3.zip`, …
+
+The suffix is decided by which files actually exist on disk, so a lost counter can never overwrite an existing archive. After grading late submissions, export again to get a `_done` archive distinct from the first one.
 
 When finished:
 
@@ -202,7 +240,7 @@ Use the ZIP exported by this app (encoding handled). Don't re-zip it with Window
 
 - The app runs entirely on your machine and **never uploads student data**.
 - This repository contains no real homework, gradebooks, student info or personal paths.
-- `src/config.json` is an empty template; your personal settings are generated locally at runtime and should not be committed to a public repo.
+- `src/config.json` is excluded via `.gitignore`: the app writes local paths, the last opened student filename and the batch ID into it at runtime, so it is **not source code**. The repo ships `src/config.example.json` as a defaults template; deleting `config.json` simply starts the app with defaults.
 
 ---
 

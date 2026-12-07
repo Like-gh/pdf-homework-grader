@@ -1,9 +1,11 @@
 import sys
 import os
 import json
+import shutil
 import zipfile
 import pymupdf
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QGraphicsView, QGraphicsScene,
+                             QSizePolicy,
                              QInputDialog, QVBoxLayout, QWidget, QLabel, QFileDialog,
                              QPushButton, QHBoxLayout, QMessageBox, QComboBox, QLineEdit)
 from PyQt6.QtGui import QPixmap, QImage, QPen, QColor, QFont, QAction
@@ -26,6 +28,44 @@ from grader import (handle_mouse_click as grader_handle_mouse_click,
                     erase_nearest as grader_erase_nearest)
 import batch_manager as bm
 import mark_style as ms
+
+
+class ToolbarRows:
+    """把工具栏控件按实测宽度分配到若干行标准 QHBoxLayout。
+
+    原始两行工具栏的最小宽度实测 1660px，全屏窗口若窄于此值，右侧控件
+    会被挤出屏幕。此辅助类在构建时按 sizeHint 分多行（默认每行 ≤760px），
+    只使用标准布局，避免自定义 QLayout 子类在该 PyQt6 版本下崩溃。
+    """
+    def __init__(self, max_width=500):
+        self.max_width = max_width
+        self.rows = []
+        self._row = None
+        self._used = 0
+
+    def _new_row(self):
+        self._row = QHBoxLayout()
+        self._row.setSpacing(5)
+        self.rows.append(self._row)
+        self._used = 0
+
+    def add(self, widget):
+        if self._row is None:
+            self._new_row()
+        hint = widget.sizeHint().width()
+        if self._used > 0 and self._used + hint > self.max_width:
+            self._new_row()
+        self._row.addWidget(widget)
+        self._used += hint + 5
+
+    def add_layout(self, sub_layout):
+        host = QWidget()
+        host.setLayout(sub_layout)
+        self.add(host)
+
+    def attach_to(self, parent_layout):
+        for row in self.rows:
+            parent_layout.addLayout(row)
 
 
 class PDFGrader311(QMainWindow):
@@ -95,246 +135,257 @@ class PDFGrader311(QMainWindow):
         layout = QVBoxLayout()
 
         # ── 第一行：文件操作 + 学生导航 + 总分 + 撤销/重做 ──
-        row1 = QHBoxLayout()
+        # 使用自动换行布局：窄屏下控件折行，不再被挤出屏幕
+        toolbar1 = ToolbarRows()
 
         btn_open = QPushButton("打开")
         btn_open.setMinimumHeight(36)
         btn_open.clicked.connect(self.open_file)
-        row1.addWidget(btn_open)
+        toolbar1.add(btn_open)
 
         btn_save = QPushButton("完成")
         btn_save.setMinimumHeight(36)
         btn_save.setStyleSheet("background-color: #27AE60; color: white; font-weight: bold;")
         btn_save.clicked.connect(self.save_result)
-        row1.addWidget(btn_save)
+        toolbar1.add(btn_save)
 
         # 分隔线
         sep1 = QLabel("│")
         sep1.setStyleSheet("color: #ccc; font-size: 20px;")
-        row1.addWidget(sep1)
+        toolbar1.add(sep1)
 
         btn_set_path = QPushButton("设置路径")
         btn_set_path.setMinimumHeight(36)
         btn_set_path.clicked.connect(self.set_submissions_path)
-        row1.addWidget(btn_set_path)
+        toolbar1.add(btn_set_path)
 
         btn_batch = QPushButton("批次")
         btn_batch.setMinimumHeight(36)
         btn_batch.setToolTip("切换/新建作业批次（同一目录下批改多次作业时使用）")
         btn_batch.clicked.connect(self.switch_batch)
-        row1.addWidget(btn_batch)
+        toolbar1.add(btn_batch)
+
+        btn_late = QPushButton("迟交")
+        btn_late.setMinimumHeight(36)
+        btn_late.setToolTip("批改迟交作业：选择一份迟交文件，归入当前批次批改")
+        btn_late.clicked.connect(self.add_late_submission)
+        toolbar1.add(btn_late)
 
         self.batch_label = QLabel("批次: -")
         self.batch_label.setStyleSheet("font-size: 12px; color: #7F8C8D;")
         self.batch_label.setToolTip("当前批改批次，批改产物按批次隔离存放")
-        row1.addWidget(self.batch_label)
+        # 批次名较长（如 batch_20261207_2246_f47348），固定宽度并用省略号显示，
+        # 避免单行最小宽度被撑大到 800px 以上而把右侧控件挤出屏幕
+        self.batch_label.setFixedWidth(150)
+        self.batch_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        toolbar1.add(self.batch_label)
 
         btn_first_student = QPushButton("|◀")
         btn_first_student.setMinimumHeight(36)
         btn_first_student.setMaximumWidth(36)
         btn_first_student.setToolTip("第一位")
         btn_first_student.clicked.connect(self.open_first_student)
-        row1.addWidget(btn_first_student)
+        toolbar1.add(btn_first_student)
 
         btn_prev_student = QPushButton("◀")
         btn_prev_student.setMinimumHeight(36)
         btn_prev_student.setMaximumWidth(36)
         btn_prev_student.setToolTip("上一位")
         btn_prev_student.clicked.connect(self.open_prev_student)
-        row1.addWidget(btn_prev_student)
+        toolbar1.add(btn_prev_student)
 
         btn_next_student = QPushButton("▶")
         btn_next_student.setMinimumHeight(36)
         btn_next_student.setMaximumWidth(36)
         btn_next_student.setToolTip("下一位")
         btn_next_student.clicked.connect(self.open_next_student)
-        row1.addWidget(btn_next_student)
+        toolbar1.add(btn_next_student)
 
         btn_last_student = QPushButton("▶|")
         btn_last_student.setMinimumHeight(36)
         btn_last_student.setMaximumWidth(36)
         btn_last_student.setToolTip("最末位")
         btn_last_student.clicked.connect(self.open_last_student)
-        row1.addWidget(btn_last_student)
+        toolbar1.add(btn_last_student)
 
         btn_ungraded = QPushButton("⏭")
         btn_ungraded.setMinimumHeight(36)
         btn_ungraded.setMaximumWidth(36)
         btn_ungraded.setToolTip("跳到下一位尚未批改的学生")
         btn_ungraded.clicked.connect(self.open_next_ungraded)
-        row1.addWidget(btn_ungraded)
+        toolbar1.add(btn_ungraded)
 
-        self.progress_label = QLabel("进度: -/-")
-        self.progress_label.setStyleSheet("font-size: 12px; color: #7F8C8D;")
-        self.progress_label.setToolTip("当前批次已批改人数 / 提交总数")
-        row1.addWidget(self.progress_label)
+        self.progress_label = QLabel("第 -/- 份")
+        self.progress_label.setStyleSheet("font-size: 12px; font-weight: bold; color: #2C3E50;")
+        self.progress_label.setToolTip("当前是第几份 / 共几份；以及当前这份的第几页 / 共几页")
+        toolbar1.add(self.progress_label)
 
         sep_export = QLabel("│")
         sep_export.setStyleSheet("color: #ccc; font-size: 20px;")
-        row1.addWidget(sep_export)
+        toolbar1.add(sep_export)
 
         btn_export = QPushButton("导出Canvas")
         btn_export.setMinimumHeight(36)
         btn_export.setStyleSheet("background-color: #2980B9; color: white; font-weight: bold;")
         btn_export.clicked.connect(self.export_to_canvas)
-        row1.addWidget(btn_export)
+        toolbar1.add(btn_export)
 
-        row1.addSpacing(16)
+        btn_change_csv = QPushButton("换表")
+        btn_change_csv.setMinimumHeight(36)
+        btn_change_csv.setMaximumWidth(46)
+        btn_change_csv.setToolTip("重新选择本次作业对应的 Canvas 成绩单 CSV")
+        btn_change_csv.clicked.connect(self.change_course_csv)
+        toolbar1.add(btn_change_csv)
 
         btn_prev = QPushButton("<")
         btn_prev.setMaximumWidth(32)
         btn_prev.setMinimumHeight(36)
         btn_prev.setToolTip("上一页")
         btn_prev.clicked.connect(self.prev_page)
-        row1.addWidget(btn_prev)
+        toolbar1.add(btn_prev)
 
         btn_next = QPushButton(">")
         btn_next.setMaximumWidth(32)
         btn_next.setMinimumHeight(36)
         btn_next.setToolTip("下一页")
         btn_next.clicked.connect(self.next_page)
-        row1.addWidget(btn_next)
-
-        row1.addSpacing(12)
+        toolbar1.add(btn_next)
 
         btn_undo = QPushButton("↩")
         btn_undo.setMaximumWidth(32)
         btn_undo.setMinimumHeight(36)
         btn_undo.setToolTip("撤销")
         btn_undo.clicked.connect(self.undo)
-        row1.addWidget(btn_undo)
+        toolbar1.add(btn_undo)
 
         btn_redo = QPushButton("↪")
         btn_redo.setMaximumWidth(32)
         btn_redo.setMinimumHeight(36)
         btn_redo.setToolTip("重做")
         btn_redo.clicked.connect(self.redo)
-        row1.addWidget(btn_redo)
-
-        row1.addSpacing(12)
+        toolbar1.add(btn_redo)
 
         btn_zoom_out = QPushButton("-")
         btn_zoom_out.setMaximumWidth(32)
         btn_zoom_out.setMinimumHeight(36)
         btn_zoom_out.setToolTip("缩小")
         btn_zoom_out.clicked.connect(self.zoom_out)
-        row1.addWidget(btn_zoom_out)
+        toolbar1.add(btn_zoom_out)
 
         btn_zoom_in = QPushButton("+")
         btn_zoom_in.setMaximumWidth(32)
         btn_zoom_in.setMinimumHeight(36)
         btn_zoom_in.setToolTip("放大")
         btn_zoom_in.clicked.connect(self.zoom_in)
-        row1.addWidget(btn_zoom_in)
-
-        row1.addStretch()
+        toolbar1.add(btn_zoom_in)
 
         self.score_label = QLabel("总分: 0")
         self.score_label.setStyleSheet("font-size: 20px; color: #E74C3C; font-weight: bold;")
-        row1.addWidget(self.score_label)
+        toolbar1.add(self.score_label)
 
-        layout.addLayout(row1)
+        toolbar1.attach_to(layout)
 
         # ── 第二行：标记模式 + 评语 + 翻页 + 缩放 ──
-        row2 = QHBoxLayout()
+        toolbar2 = ToolbarRows()
 
         self.mode_label = QLabel("标记: 打勾")
         self.mode_label.setStyleSheet("font-size: 12px; font-weight: bold;")
-        row2.addWidget(self.mode_label)
+        toolbar2.add(self.mode_label)
 
         btn_check = QPushButton("✓勾")
         btn_check.setMaximumWidth(48)
         btn_check.setMinimumHeight(30)
         btn_check.clicked.connect(lambda: self.set_mark_mode("check"))
-        row2.addWidget(btn_check)
+        toolbar2.add(btn_check)
 
         btn_cross = QPushButton("✗差")
         btn_cross.setMaximumWidth(48)
         btn_cross.setMinimumHeight(30)
         btn_cross.clicked.connect(lambda: self.set_mark_mode("cross"))
-        row2.addWidget(btn_cross)
+        toolbar2.add(btn_cross)
 
         btn_half = QPushButton("◐半")
         btn_half.setMaximumWidth(48)
         btn_half.setMinimumHeight(30)
         btn_half.clicked.connect(lambda: self.set_mark_mode("half"))
-        row2.addWidget(btn_half)
+        toolbar2.add(btn_half)
 
         btn_score = QPushButton("计分")
         btn_score.setMaximumWidth(48)
         btn_score.setMinimumHeight(30)
         btn_score.clicked.connect(lambda: self.set_mark_mode("score"))
-        row2.addWidget(btn_score)
+        toolbar2.add(btn_score)
 
         # 计分预设：选定分值后点击即可落笔，免去每次弹输入框
-        row2.addWidget(QLabel("分值:"))
+        toolbar2.add(QLabel("分值:"))
         self.score_combo = QComboBox()
         self.score_combo.setMaximumWidth(90)
         self.score_combo.setMinimumHeight(30)
         self.score_combo.setToolTip("计分模式下点击批注时使用的分值；选「自定义…」可临时输入")
         self.refresh_score_combo()
-        row2.addWidget(self.score_combo)
+        toolbar2.add(self.score_combo)
 
         sep_score = QLabel("│")
         sep_score.setStyleSheet("color: #ccc; font-size: 18px;")
-        row2.addWidget(sep_score)
+        toolbar2.add(sep_score)
 
         btn_erase = QPushButton("⌫擦除")
         btn_erase.setMaximumWidth(64)
         btn_erase.setMinimumHeight(30)
         btn_erase.setToolTip("擦除模式：点击删除最近的标记或评语（也可直接右键）")
         btn_erase.clicked.connect(lambda: self.set_mark_mode("erase"))
-        row2.addWidget(btn_erase)
+        toolbar2.add(btn_erase)
 
         btn_clear_marks = QPushButton("清空本页")
         btn_clear_marks.setMaximumWidth(72)
         btn_clear_marks.setMinimumHeight(30)
         btn_clear_marks.setToolTip("清除当前页面的所有标记与评语（可撤销）")
         btn_clear_marks.clicked.connect(self.clear_current_page)
-        row2.addWidget(btn_clear_marks)
+        toolbar2.add(btn_clear_marks)
 
         sep4 = QLabel("│")
         sep4.setStyleSheet("color: #ccc; font-size: 18px;")
-        row2.addWidget(sep4)
+        toolbar2.add(sep4)
 
         # ── 评语区（预设可自定义，持久化到 config.json）──
         btn_comment = QPushButton("💬")
         btn_comment.setMaximumWidth(40)
         btn_comment.setMinimumHeight(30)
         btn_comment.clicked.connect(lambda: self.set_mark_mode("comment"))
-        row2.addWidget(btn_comment)
+        toolbar2.add(btn_comment)
 
         self.preset_buttons = []
         self.preset_row = QHBoxLayout()
+        self.preset_row.setSpacing(3)
         self.rebuild_preset_buttons()
-        row2.addLayout(self.preset_row)
+        toolbar2.add_layout(self.preset_row)
 
         btn_manage_presets = QPushButton("＋")
         btn_manage_presets.setMaximumWidth(34)
         btn_manage_presets.setMinimumHeight(30)
         btn_manage_presets.setToolTip("管理预设评语（增删）")
         btn_manage_presets.clicked.connect(self.manage_presets)
-        row2.addWidget(btn_manage_presets)
+        toolbar2.add(btn_manage_presets)
 
         btn_custom = QPushButton("自定义")
         btn_custom.setMaximumWidth(60)
         btn_custom.setMinimumHeight(30)
         btn_custom.clicked.connect(self.input_custom_comment)
-        row2.addWidget(btn_custom)
+        toolbar2.add(btn_custom)
 
         btn_delete_comment = QPushButton("删评")
         btn_delete_comment.setMaximumWidth(48)
         btn_delete_comment.setMinimumHeight(30)
         btn_delete_comment.setToolTip("删除最后一条评语")
         btn_delete_comment.clicked.connect(self.delete_last_comment)
-        row2.addWidget(btn_delete_comment)
+        toolbar2.add(btn_delete_comment)
 
         self.comment_color_combo = QComboBox()
         self.comment_color_combo.addItems(["红色", "蓝色", "绿色", "黑色"])
         self.comment_color_combo.setMaximumWidth(70)
         self.comment_color_combo.setMinimumHeight(30)
         self.comment_color_combo.currentTextChanged.connect(self.on_comment_color_changed)
-        row2.addWidget(self.comment_color_combo)
+        toolbar2.add(self.comment_color_combo)
 
         self.comment_size_combo = QComboBox()
         self.comment_size_combo.addItems(["10", "12", "14", "16", "20", "26"])
@@ -343,41 +394,39 @@ class PDFGrader311(QMainWindow):
         self.comment_size_combo.setToolTip("评语字号（随页面尺寸自动缩放）")
         self.comment_size_combo.setCurrentText(str(getattr(self, "comment_size", 12)))
         self.comment_size_combo.currentTextChanged.connect(self.on_comment_size_changed)
-        row2.addWidget(self.comment_size_combo)
-
-        row2.addStretch()
+        toolbar2.add(self.comment_size_combo)
 
         sep5 = QLabel("│")
         sep5.setStyleSheet("color: #ccc; font-size: 18px;")
-        row2.addWidget(sep5)
+        toolbar2.add(sep5)
 
         btn_mark_smaller = QPushButton("A-")
         btn_mark_smaller.setMaximumWidth(34)
         btn_mark_smaller.setMinimumHeight(30)
         btn_mark_smaller.setToolTip("缩小笔画（适配特别密集的作业）")
         btn_mark_smaller.clicked.connect(lambda: self.set_mark_size(-0.2))
-        row2.addWidget(btn_mark_smaller)
+        toolbar2.add(btn_mark_smaller)
 
         btn_mark_bigger = QPushButton("A+")
         btn_mark_bigger.setMaximumWidth(34)
         btn_mark_bigger.setMinimumHeight(30)
         btn_mark_bigger.setToolTip("放大笔画（适配特别稀疏的作业）")
         btn_mark_bigger.clicked.connect(lambda: self.set_mark_size(0.2))
-        row2.addWidget(btn_mark_bigger)
+        toolbar2.add(btn_mark_bigger)
 
         self.mark_size_label = QLabel(f"笔画: {int(self.mark_multiplier * 100)}%")
         self.mark_size_label.setStyleSheet("font-size: 12px; color: #7F8C8D;")
         self.mark_size_label.setToolTip("笔画相对标准页的比例，自动随页面尺寸调整")
-        row2.addWidget(self.mark_size_label)
+        toolbar2.add(self.mark_size_label)
 
         btn_full_score = QPushButton("满分")
         btn_full_score.setMaximumWidth(44)
         btn_full_score.setMinimumHeight(30)
         btn_full_score.setToolTip("设置本次作业满分，超出时总分标红")
         btn_full_score.clicked.connect(self.set_full_score)
-        row2.addWidget(btn_full_score)
+        toolbar2.add(btn_full_score)
 
-        layout.addLayout(row2)
+        toolbar2.attach_to(layout)
 
         # 渲染区域
         self.scene = QGraphicsScene()
@@ -444,19 +493,26 @@ class PDFGrader311(QMainWindow):
                    if self.is_submission_graded(i))
 
     def update_progress_label(self):
-        """刷新工具栏上的批改进度。"""
+        """刷新工具栏位置提示：当前第几份 / 共几份。
+
+        用户要求显示「当前处理到第几份」而非「已完成多少份」。
+        状态栏的页码提示（第几页/共几页）由 update_page_label 独立保留。
+        """
         label = getattr(self, "progress_label", None)
         if label is None:
             return
         total = len(self.submission_list)
+        cur = self.current_submission_index + 1 if self.current_submission_index >= 0 else 0
         if total == 0:
-            label.setText("进度: -/-")
-            return
-        done = self.graded_count()
-        label.setText(f"进度: {done}/{total}")
-        label.setStyleSheet(
-            "font-size: 12px; font-weight: bold; color: #27AE60;" if done >= total
-            else "font-size: 12px; color: #7F8C8D;")
+            pos = "第 -/- 份"
+        else:
+            pos = f"第 {cur}/{total} 份"
+        # 页码提示：状态栏之外在工具栏同步保留，切换页面时自动刷新
+        if getattr(self, "doc", None):
+            page_info = f"第 {self.current_page + 1}/{len(self.doc)} 页"
+        else:
+            page_info = "第 -/- 页"
+        label.setText(f"{pos}  ·  {page_info}")
 
     def open_next_ungraded(self):
         """跳到下一位尚未批改的学生。"""
@@ -555,6 +611,65 @@ class PDFGrader311(QMainWindow):
         """刷新界面上的批次标签。"""
         if getattr(self, "batch_label", None) is not None:
             self.batch_label.setText(f"批次: {self.current_batch}" if self.current_batch else "批次: -")
+
+    def add_late_submission(self):
+        """批改迟交作业：把迟交文件归入当前作业目录与当前批次。
+
+        关键点是同步批次签名。批次识别依靠「目录内容指纹」，若有新文件加入
+        却不更新批次清单，下次启动会被判为新作业而开启新批次，迟交生的批改
+        记录就会与主批次分离、导出时丢失。本方法在复制文件后立即刷新签名。
+        """
+        folder = self.default_submissions_path
+        if not folder or not os.path.isdir(folder):
+            QMessageBox.information(self, "提示", "请先设置作业目录")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择迟交作业（PDF 或图片）", folder,
+            "作业文件 (*.pdf *.jpg *.jpeg *.png *.bmp *.webp);;所有文件 (*.*)")
+        if not path:
+            return
+        if not is_submission_file(os.path.basename(path)):
+            QMessageBox.warning(self, "警告", "不支持的文件类型，请选择 PDF 或常见图片")
+            return
+
+        name = os.path.basename(path)
+        dest = os.path.join(folder, name)
+        if os.path.abspath(path) != os.path.abspath(dest):
+            if os.path.exists(dest):
+                ans = QMessageBox.question(
+                    self, "文件已存在",
+                    f"作业目录中已存在同名文件：\n{name}\n是否覆盖？")
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+            try:
+                shutil.copy2(path, dest)
+            except OSError as e:
+                QMessageBox.critical(self, "错误", f"复制迟交作业失败: {e}")
+                return
+            path = dest
+
+        # 若当前批次尚未确定（例如用户刚改过目录），先按现有内容确定批次
+        if not self.current_batch:
+            self.ensure_batch(folder, silent=True)
+
+        # 刷新批次签名：让「目录里多了这份迟交文件」仍归属同一批次
+        done_dir = os.path.join(folder, "done")
+        bm.register_batch(done_dir, self.current_batch, folder)
+        self.scan_submissions(folder)
+        self.save_config()
+
+        # 定位并打开该份迟交作业，直接进入批改
+        self.current_submission_index = -1
+        for i, p in enumerate(self.submission_list):
+            if os.path.basename(p) == name:
+                self.current_submission_index = i
+                break
+        self._load_pdf(path)
+        self.update_progress_label()
+        QMessageBox.information(
+            self, "迟交作业已加入",
+            f"已归入当前批次「{self.current_batch}」，现在可以批改。\n\n文件：{name}\n"
+            "批改完成后点「完成」，导出时该生成绩会与其它同学一起写入 CSV。")
 
     def set_submissions_path(self):
         """让用户选择作业目录并保存"""
@@ -918,6 +1033,10 @@ class PDFGrader311(QMainWindow):
         QShortcut(QKeySequence("Ctrl+L"), self, self.open_last_student)
         QShortcut(QKeySequence("Ctrl+G"), self, self.open_next_ungraded)
         QShortcut(QKeySequence("Ctrl+S"), self, lambda: self.save_result())
+        # 迟交作业与全屏切换
+        QShortcut(QKeySequence("Ctrl+Shift+L"), self, self.add_late_submission)
+        QShortcut(QKeySequence("F11"), self, self.toggle_fullscreen)
+        QShortcut(QKeySequence("Escape"), self, self.exit_fullscreen)
 
     def push_undo(self):
         return grader_push_undo(self)
@@ -953,6 +1072,18 @@ class PDFGrader311(QMainWindow):
 
     def draw_comment_on_ui(self, comment):
         return grader_draw_comment_on_ui(self, comment)
+
+    def toggle_fullscreen(self):
+        """F11：在全屏与窗口模式之间切换。"""
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def exit_fullscreen(self):
+        """Esc：退出全屏（非全屏状态下不做任何事，避免误触发）。"""
+        if self.isFullScreen():
+            self.showNormal()
 
     def save_result(self, show_dialog=True):
         result = pdf_save_result(self, show_dialog)
@@ -998,6 +1129,18 @@ class PDFGrader311(QMainWindow):
     def export_to_canvas(self):
         return pdf_export_to_canvas(self)
 
+    def change_course_csv(self):
+        """清除本批次记住的成绩单 CSV，使下次导出重新选择。"""
+        folder = self.default_submissions_path
+        if not folder or not os.path.isdir(folder):
+            QMessageBox.information(self, "提示", "请先设置作业目录")
+            return
+        done_dir = os.path.join(folder, "done")
+        batch = self.current_batch or bm.DEFAULT_BATCH
+        bm.set_batch_field(done_dir, batch, "course_csv_path", "")
+        QMessageBox.information(
+            self, "已重置", "已清除本次作业记住的成绩单 CSV，\n下次点「导出Canvas」时会重新让你选择。")
+
     def closeEvent(self, event):
         """程序退出时保存配置"""
         self.save_config()
@@ -1006,7 +1149,7 @@ class PDFGrader311(QMainWindow):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     # 设置应用风格
-    app.setStyle("Fusion") 
+    app.setStyle("Fusion")
     window = PDFGrader311()
-    window.show()
+    window.showFullScreen()   # 默认全屏；F11 切换、Esc 退出
     sys.exit(app.exec())

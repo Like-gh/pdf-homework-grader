@@ -200,6 +200,21 @@ def register_batch(done_dir, batch_name, submissions_dir, extra=None):
     return info
 
 
+def get_batch_field(done_dir, batch_name, key, default=None):
+    """读取批次清单中的自定义字段（如本次作业选择的性能单 CSV 路径）。"""
+    return load_batches(done_dir).get(batch_name, {}).get(key, default)
+
+
+def set_batch_field(done_dir, batch_name, key, value):
+    """写入批次清单的自定义字段，不影响签名等既有字段。"""
+    batches = load_batches(done_dir)
+    info = batches.get(batch_name, {})
+    info[key] = value
+    batches[batch_name] = info
+    save_batches(done_dir, batches)
+    return info
+
+
 def batch_dir(done_dir, batch_name):
     """返回某批次的产物目录路径。"""
     return os.path.join(done_dir, sanitize_batch_name(batch_name))

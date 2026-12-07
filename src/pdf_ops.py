@@ -377,7 +377,8 @@ def save_result(self, show_dialog=True):
 def _identify_absentees(rows, meta, index):
     """列出成绩单里「有身份但本批次没有成绩」的真实学生。
 
-    用于在导出前询问是否登记为 0 分，避免缺交学生被静默跳过。
+    导出时据此区分「已交但未批」与「确未提交」：只有确未提交的学生
+    才会被登记为空白，避免误清空尚未批改学生的成绩。
     """
     id_cols = meta["id_cols"]
     name_col = meta["name_col"] if meta["name_col"] is not None else meta["student_col"]
@@ -432,9 +433,9 @@ def _group_absentees(self, absentees, done_dir):
                     matched_ungraded = True
                 break
         if matched_ungraded:
-            ungraded.append(name)
+            ungraded.append((name, ids))
         else:
-            nosubmit.append(name)
+            nosubmit.append((name, ids))
     return ungraded, nosubmit
 
 
@@ -464,11 +465,26 @@ def export_to_canvas(self):
         QMessageBox.warning(self, "警告", f"scores.csv不存在:\n{scores_path}")
         return
 
-    # ── 1. 选择 Canvas 成绩单 CSV ──
-    course_csv_path, _ = QFileDialog.getOpenFileName(
-        self, "选择Canvas成绩单 CSV（Grades 导出）", root_done, "CSV Files (*.csv)")
-    if not course_csv_path:
-        return
+    # ── 1. 选择 Canvas 成绩单 CSV（每个批次记住一次，后续导出直接用）──
+    saved_csv = bm.get_batch_field(root_done, batch, "course_csv_path", "")
+    pending_csv_path = ""
+    if saved_csv and os.path.isfile(saved_csv):
+        course_csv_path = saved_csv
+    else:
+        # 首次导出，或记住的文件已不存在 / 被移走：提示重新选择
+        start_dir = os.path.dirname(saved_csv) if saved_csv else root_done
+        if not os.path.isdir(start_dir):
+            start_dir = root_done
+        QMessageBox.information(
+            self, "选择成绩单",
+            "本次作业首次导出，请选择对应的 Canvas 成绩单 CSV。\n"
+            "选择后会被记住，后续导出不再重复询问；可点击工具栏「换表」重新选择。")
+        course_csv_path, _ = QFileDialog.getOpenFileName(
+            self, "选择Canvas成绩单 CSV（Grades 导出）", start_dir, "CSV Files (*.csv)")
+        if not course_csv_path:
+            return
+        # 按批次记住所选成绩单；写回 CSV 成功后再落盘记忆，避免失败时记住错误路径
+        pending_csv_path = course_csv_path
 
     try:
         rows, encoding = ce.read_csv_rows(course_csv_path)
@@ -508,31 +524,26 @@ def export_to_canvas(self):
 
     index, conflicts, primary_of = ce.build_identifier_index(scores, done_dir, student_names)
     absentees = _identify_absentees(rows, meta, index)
-    absent_value = None
+
+    # 未交作业 → 成绩单填空白；已提交但尚未批改 → 保持原值不动。
+    # 两类学生必须区分：把「尚未批改」清空会造成错录，这是旧版询问框的风险点。
+    absent_value, absent_keys = None, None
+    blanked_names = []
+    ungraded_names = []
     if absentees:
         ungraded, nosubmit = _group_absentees(self, absentees, done_dir)
-        lines = [f"本批次有 {len(absentees)} 位学生没有成绩记录："]
-        if ungraded:
-            lines.append("")
-            lines.append(f"  · 尚未批改（作业已提交，但本批次未批）{len(ungraded)} 人："
-                         + "、".join(ungraded[:8]) + ("…" if len(ungraded) > 8 else ""))
+        ungraded_names = [name for name, _ in ungraded]
         if nosubmit:
-            lines.append("")
-            lines.append(f"  · 没有提交记录（目录中找不到作业）{len(nosubmit)} 人："
-                         + "、".join(nosubmit[:8]) + ("…" if len(nosubmit) > 8 else ""))
-        lines.append("")
-        if ungraded:
-            lines.append("⚠ 若本次作业尚未批改完，请不要登记：")
-            lines.append("   “尚未批改”的学生会被一并写成 0 分。")
-            lines.append("")
-        lines.append("是否为这些学生登记 0 分（缺交）？")
-        lines.append("选择“否”表示保留成绩单中的原值不动。")
-        ans = QMessageBox.question(self, "缺交登记", "\n".join(lines))
-        if ans == QMessageBox.StandardButton.Yes:
-            absent_value = "0"
+            absent_value = ""          # 空白，而非 0 分
+            absent_keys = set()
+            for name, ids in nosubmit:
+                if name:
+                    absent_keys.add(name)
+                absent_keys.update(ids)
+            blanked_names = [name for name, _ in nosubmit]
 
     result = ce.apply_scores(rows, meta, index, assignment_id, primary_of,
-                             absent_value=absent_value)
+                             absent_value=absent_value, absent_keys=absent_keys)
 
     # ── 4. 原地写回成绩单（原子替换，不生成 .bak 等额外文件）──
     # 沿用成绩单原本的编码，保证「只更新分数、不改变文件本身」。
@@ -542,13 +553,25 @@ def export_to_canvas(self):
     except Exception as e:
         QMessageBox.critical(self, "错误", f"写入成绩单失败: {str(e)}")
         return
+    if pending_csv_path:
+        bm.set_batch_field(root_done, batch, "course_csv_path", pending_csv_path)
 
-    # ── 5. 打包 ZIP：默认文件名与作业目录同名，位置跟随成绩单所在目录 ──
+    # ── 5. 打包 ZIP ──
+    # 首次导出：与作业目录同名；第二次起加 "_done" 后缀，以示区别且不覆盖首份。
+    # 以磁盘上实际存在的同名文件为判据，而非仅靠计数器：即使上次导出后计数
+    # 丢失或用户手改过文件名，也能自动避开已占用的名字。
     folder = self.default_submissions_path or (
         os.path.dirname(self.pdf_path) if self.pdf_path else "")
     folder_name = os.path.basename(os.path.normpath(folder)) if folder else ""
-    default_zip = os.path.join(os.path.dirname(course_csv_path),
-                               (folder_name or batch) + ".zip")
+    stem = folder_name or batch
+    zip_dir = os.path.dirname(course_csv_path)
+    default_zip = os.path.join(zip_dir, stem + ".zip")
+    if os.path.exists(default_zip):
+        default_zip = os.path.join(zip_dir, stem + "_done.zip")
+        n = 2
+        while os.path.exists(default_zip):
+            default_zip = os.path.join(zip_dir, f"{stem}_done{n}.zip")
+            n += 1
     zip_path, _ = QFileDialog.getSaveFileName(
         self, "保存ZIP文件", default_zip, "ZIP Files (*.zip)")
     if not zip_path:
@@ -580,7 +603,11 @@ def export_to_canvas(self):
     ]
     if result.get("absent"):
         names = "、".join(result["absent_names"][:8]) + ("…" if len(result["absent_names"]) > 8 else "")
-        lines.append(f"缺交登记 0 分 {result['absent']} 人：{names}")
+        lines.append(f"未交作业已填空白 {result['absent']} 人：{names}")
+    if ungraded_names:
+        lines.append("")
+        lines.append(f"⚠ 以下 {len(ungraded_names)} 人已提交但尚未批改，该列保持原值："
+                     + "、".join(ungraded_names[:8]) + ("…" if len(ungraded_names) > 8 else ""))
     if result["unmatched"]:
         lines.append("")
         lines.append(f"⚠ 以下 {len(result['unmatched'])} 行未匹配到成绩（该列保持原值）：")

@@ -1,2 +1,2 @@
-PyMuPDF
+PyMuPDF>=2.1
 PyQt6
